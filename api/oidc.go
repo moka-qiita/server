@@ -58,6 +58,7 @@ func NewOIDC(conf *config.Configuration, db *database.GormDatabase, userChangeNo
 		rp.WithPKCE(cookieHandler),
 		rp.WithSigningAlgsFromDiscovery(),
 		rp.WithLogger(slog.New(zerolog.NewSlogHandler(log.Logger))),
+		rp.WithHTTPClient(&http.Client{Timeout: oidcHTTPTimeout}),
 	}
 
 	provider, err := rp.NewRelyingPartyOIDC(
@@ -91,7 +92,10 @@ func NewOIDC(conf *config.Configuration, db *database.GormDatabase, userChangeNo
 	}
 }
 
-const pendingSessionMaxAge = 10 * time.Minute
+const (
+	pendingSessionMaxAge = 10 * time.Minute
+	oidcHTTPTimeout      = 15 * time.Second
+)
 
 type pendingOIDCSession struct {
 	RedirectURI string

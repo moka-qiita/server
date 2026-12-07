@@ -13,13 +13,16 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/gotify/server/v3/auth"
+	"github.com/gotify/server/v3/config"
 	"github.com/gotify/server/v3/decaymap"
 	"github.com/gotify/server/v3/mode"
 	"github.com/gotify/server/v3/model"
 	"github.com/gotify/server/v3/test/testdb"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"github.com/zitadel/oidc/v3/pkg/client/rp"
+	httphelper "github.com/zitadel/oidc/v3/pkg/http"
 	"github.com/zitadel/oidc/v3/pkg/oidc"
 )
 
@@ -718,4 +721,37 @@ func (s *OIDCSuite) Test_ExternalTokenHandler_UnknownState() {
 
 	assert.Equal(s.T(), 400, s.recorder.Code)
 	assert.EqualError(s.T(), s.ctx.Errors.Last(), "unknown or expired state")
+}
+
+func (s *OIDCSuite) Test_NewOIDC_SetsHTTPClientTimeout() {
+	var discoveryServer *httptest.Server
+	discoveryServer = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"issuer":                 discoveryServer.URL,
+			"authorization_endpoint": discoveryServer.URL + "/authorize",
+			"token_endpoint":         discoveryServer.URL + "/token",
+			"userinfo_endpoint":      discoveryServer.URL + "/userinfo",
+			"jwks_uri":               discoveryServer.URL + "/jwks",
+		})
+	}))
+	defer discoveryServer.Close()
+
+	conf := &config.Configuration{
+		PassStrength: 5,
+		OIDC: config.OIDC{
+			Enabled:      true,
+			Issuer:       discoveryServer.URL,
+			ClientID:     "client-id",
+			ClientSecret: "client-secret",
+			RedirectURL:  "http://localhost/auth/oidc/callback",
+			Scopes:       []string{"openid"},
+		},
+	}
+	oidcAPI := NewOIDC(conf, s.db.GormDatabase, &UserChangeNotifier{})
+	require.NotNil(s.T(), oidcAPI)
+	require.NotNil(s.T(), oidcAPI.Provider)
+	client := oidcAPI.Provider.HttpClient()
+	assert.NotSame(s.T(), httphelper.DefaultHTTPClient, client, "OIDC should configure a dedicated HTTP client instead of relying on library default")
+	assert.Equal(s.T(), 15*time.Second, client.Timeout, "OIDC HTTP client must have explicit 15s timeout")
 }
