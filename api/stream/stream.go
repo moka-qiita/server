@@ -65,13 +65,13 @@ func (a *API) NotifyDeletedUser(userID uint) error {
 
 // NotifyDeletedClient closes existing connections with the given token.
 func (a *API) NotifyDeletedClient(userID uint, token string) {
+	var toClose []*client
 	a.lock.Lock()
-	defer a.lock.Unlock()
 	if clients, ok := a.clients[userID]; ok {
 		for i := len(clients) - 1; i >= 0; i-- {
 			client := clients[i]
 			if client.token == token {
-				client.Close()
+				toClose = append(toClose, client)
 				last := len(clients) - 1
 				clients[i] = clients[last]
 				clients[last] = nil
@@ -83,6 +83,22 @@ func (a *API) NotifyDeletedClient(userID uint, token string) {
 		} else {
 			a.clients[userID] = clients
 		}
+	}
+	a.lock.Unlock()
+
+	var firstPanic any
+	for _, client := range toClose {
+		func() {
+			defer func() {
+				if r := recover(); r != nil && firstPanic == nil {
+					firstPanic = r
+				}
+			}()
+			client.Close()
+		}()
+	}
+	if firstPanic != nil {
+		panic(firstPanic)
 	}
 }
 

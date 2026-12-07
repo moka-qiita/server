@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -528,7 +531,7 @@ func clients(api *API, user uint) []*client {
 	api.lock.RLock()
 	defer api.lock.RUnlock()
 
-	return api.clients[user]
+	return slices.Clone(api.clients[user])
 }
 
 func countClients(a *API) int {
@@ -744,4 +747,258 @@ func TestNotifyDeletedClientClearsReferenceAndDeletesEmptyUser(t *testing.T) {
 	assert.Nil(t, backing[0], "trailing element 0 in backing array must be nil")
 	_, exists := api.clients[1]
 	assert.False(t, exists, "userID entry must be deleted from map when empty")
+}
+
+type pipeListener struct {
+	ch   chan net.Conn
+	done chan struct{}
+	once sync.Once
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.ch:
+		return c, nil
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *pipeListener) Close() error {
+	l.once.Do(func() { close(l.done) })
+	return nil
+}
+
+func (l *pipeListener) Addr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0}
+}
+
+func newPipeWebSocketConn(t *testing.T) *websocket.Conn {
+	t.Helper()
+	serverConn, clientConn := net.Pipe()
+	t.Cleanup(func() {
+		_ = serverConn.Close()
+		_ = clientConn.Close()
+	})
+
+	ln := &pipeListener{
+		ch:   make(chan net.Conn, 1),
+		done: make(chan struct{}),
+	}
+	ln.ch <- serverConn
+
+	connCh := make(chan *websocket.Conn, 1)
+	upgrader := websocket.Upgrader{}
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, err := upgrader.Upgrade(w, r, nil)
+			if err == nil {
+				connCh <- c
+			}
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		_ = srv.Close()
+	})
+
+	dialer := websocket.Dialer{
+		NetDial: func(network, addr string) (net.Conn, error) {
+			return clientConn, nil
+		},
+	}
+	wsClient, _, err := dialer.Dial("ws://pipe.local/", nil)
+	assert.NoError(t, err)
+	t.Cleanup(func() { _ = wsClient.Close() })
+
+	select {
+	case c := <-connCh:
+		return c
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for pipe websocket conn")
+		return nil
+	}
+}
+
+func TestNotifyDeletedClientPanicSafety(t *testing.T) {
+	api := New(time.Second, time.Second, nil)
+
+	normalBefore := newClient(newPipeWebSocketConn(t), 1, "del", func(*client) {})
+	keep := newClient(newPipeWebSocketConn(t), 1, "keep", func(*client) {})
+	panicking := newClient(nil, 1, "del", func(*client) {})
+	normalAfter := newClient(newPipeWebSocketConn(t), 1, "del", func(*client) {})
+
+	for _, c := range []*client{normalBefore, keep, panicking, normalAfter} {
+		api.register(c)
+	}
+	backing := api.clients[1]
+
+	assert.Panics(t, func() {
+		api.NotifyDeletedClient(1, "del")
+	})
+
+	var tokens []string
+	assert.NotPanics(t, func() {
+		tokens = api.CollectConnectedClientTokens()
+	})
+	assert.Equal(t, []string{"keep"}, tokens)
+
+	remaining := clients(api, 1)
+	assert.Len(t, remaining, 1)
+	assert.ElementsMatch(t, []*client{keep}, remaining)
+	assert.Nil(t, backing[1], "backing slot 1 must be nil")
+	assert.Nil(t, backing[2], "backing slot 2 must be nil")
+	assert.Nil(t, backing[3], "backing slot 3 must be nil")
+
+	select {
+	case <-normalBefore.closed:
+	default:
+		t.Fatal("normalBefore client should have been closed despite panic in another client")
+	}
+	select {
+	case <-normalAfter.closed:
+	default:
+		t.Fatal("normalAfter client should have been closed")
+	}
+	select {
+	case <-keep.closed:
+		t.Fatal("keep client must remain open")
+	default:
+	}
+}
+
+func TestNotifyDeletedClientConsecutiveAndTrailingDeletion(t *testing.T) {
+	cases := []struct {
+		name   string
+		tokens []string
+		want   []string
+	}{
+		{
+			name:   "consecutive_leading",
+			tokens: []string{"del", "del", "keep1", "keep2"},
+			want:   []string{"keep1", "keep2"},
+		},
+		{
+			name:   "consecutive_middle",
+			tokens: []string{"keep1", "del", "del", "keep2"},
+			want:   []string{"keep1", "keep2"},
+		},
+		{
+			name:   "trailing_single",
+			tokens: []string{"keep1", "keep2", "del"},
+			want:   []string{"keep1", "keep2"},
+		},
+		{
+			name:   "trailing_consecutive",
+			tokens: []string{"keep1", "keep2", "del", "del"},
+			want:   []string{"keep1", "keep2"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			api := New(time.Second, time.Second, nil)
+			for _, tok := range tc.tokens {
+				c := &client{userID: 1, token: tok}
+				c.once.Do(func() {})
+				api.register(c)
+			}
+			backing := api.clients[1]
+
+			api.NotifyDeletedClient(1, "del")
+
+			remaining := clients(api, 1)
+			assert.Len(t, remaining, len(tc.want))
+			gotTokens := make([]string, 0, len(remaining))
+			for _, c := range remaining {
+				gotTokens = append(gotTokens, c.token)
+			}
+			assert.ElementsMatch(t, tc.want, gotTokens)
+
+			collected := api.CollectConnectedClientTokens()
+			assert.ElementsMatch(t, tc.want, collected)
+
+			for i := len(tc.want); i < len(backing); i++ {
+				assert.Nil(t, backing[i], "trailing backing slot %d must be nil", i)
+			}
+		})
+	}
+
+	t.Run("remove_trailing", func(t *testing.T) {
+		api := New(time.Second, time.Second, nil)
+		c1 := &client{userID: 1, token: "keep1"}
+		c2 := &client{userID: 1, token: "keep2"}
+		c3 := &client{userID: 1, token: "del"}
+		api.register(c1)
+		api.register(c2)
+		api.register(c3)
+		backing := api.clients[1]
+
+		api.remove(c3)
+
+		remaining := clients(api, 1)
+		assert.ElementsMatch(t, []*client{c1, c2}, remaining)
+		assert.Nil(t, backing[2], "trailing backing slot 2 must be nil")
+	})
+}
+
+func TestConcurrentRegisterRemoveNotifyAndClientsHelper(t *testing.T) {
+	api := New(time.Hour, time.Hour, nil)
+	const iterations = 200
+
+	var wg sync.WaitGroup
+
+	// Concurrent register and remove
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range iterations {
+				c := newClient(nil, 1, "keep", func(*client) {})
+				api.register(c)
+				close(c.closed)
+				api.remove(c)
+			}
+		}()
+	}
+
+	// Concurrent register and NotifyDeletedClient
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range iterations {
+			c := newClient(nil, 1, "del", func(*client) {})
+			c.once.Do(func() {})
+			close(c.closed)
+			api.register(c)
+			api.NotifyDeletedClient(1, "del")
+		}
+	}()
+
+	// Concurrent Notify
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		msg := &model.MessageExternal{ID: 1, Message: "concurrent"}
+		for range iterations {
+			api.Notify(1, msg)
+		}
+	}()
+
+	// Concurrent reads via clients() helper
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range iterations {
+			cs := clients(api, 1)
+			for _, c := range cs {
+				if c != nil {
+					_ = c.token
+				}
+			}
+		}
+	}()
+
+	wg.Wait()
 }
