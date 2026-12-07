@@ -72,10 +72,17 @@ func (a *API) NotifyDeletedClient(userID uint, token string) {
 			client := clients[i]
 			if client.token == token {
 				client.Close()
-				clients = append(clients[:i], clients[i+1:]...)
+				last := len(clients) - 1
+				clients[i] = clients[last]
+				clients[last] = nil
+				clients = clients[:last]
 			}
 		}
-		a.clients[userID] = clients
+		if len(clients) == 0 {
+			delete(a.clients, userID)
+		} else {
+			a.clients[userID] = clients
+		}
 	}
 }
 
@@ -107,7 +114,15 @@ func (a *API) remove(remove *client) {
 	if userIDClients, ok := a.clients[remove.userID]; ok {
 		for i, client := range userIDClients {
 			if client == remove {
-				a.clients[remove.userID] = append(userIDClients[:i], userIDClients[i+1:]...)
+				last := len(userIDClients) - 1
+				userIDClients[i] = userIDClients[last]
+				userIDClients[last] = nil
+				userIDClients = userIDClients[:last]
+				if len(userIDClients) == 0 {
+					delete(a.clients, remove.userID)
+				} else {
+					a.clients[remove.userID] = userIDClients
+				}
 				break
 			}
 		}

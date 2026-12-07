@@ -695,3 +695,53 @@ func TestNotifyDoesNotHoldLockWhileBlocked(t *testing.T) {
 	api.Notify(1, &model.MessageExternal{ID: 3, Message: "after-close"})
 	assert.Equal(t, 0, len(slow.write))
 }
+
+func TestRemoveClearsReferenceAndDeletesEmptyUser(t *testing.T) {
+	api := New(time.Second, time.Second, nil)
+	c1 := &client{userID: 1, token: "t1"}
+	c2 := &client{userID: 1, token: "t2"}
+	c3 := &client{userID: 1, token: "t3"}
+	api.register(c1)
+	api.register(c2)
+	api.register(c3)
+
+	backing := api.clients[1]
+	api.remove(c1)
+
+	remaining := api.clients[1]
+	assert.Len(t, remaining, 2)
+	assert.ElementsMatch(t, []*client{c2, c3}, remaining)
+	assert.Nil(t, backing[2], "trailing element in backing array must be nil after remove")
+
+	api.remove(c2)
+	assert.Nil(t, backing[1], "trailing element in backing array must be nil after second remove")
+	api.remove(c3)
+	assert.Nil(t, backing[0], "trailing element in backing array must be nil after final remove")
+	_, exists := api.clients[1]
+	assert.False(t, exists, "userID entry must be deleted from map when empty")
+}
+
+func TestNotifyDeletedClientClearsReferenceAndDeletesEmptyUser(t *testing.T) {
+	api := New(time.Second, time.Second, nil)
+	c1 := &client{userID: 1, token: "del"}
+	c2 := &client{userID: 1, token: "keep"}
+	c3 := &client{userID: 1, token: "del"}
+	for _, c := range []*client{c1, c2, c3} {
+		c.once.Do(func() {})
+		api.register(c)
+	}
+
+	backing := api.clients[1]
+	api.NotifyDeletedClient(1, "del")
+
+	remaining := api.clients[1]
+	assert.Len(t, remaining, 1)
+	assert.ElementsMatch(t, []*client{c2}, remaining)
+	assert.Nil(t, backing[1], "trailing element 1 in backing array must be nil")
+	assert.Nil(t, backing[2], "trailing element 2 in backing array must be nil")
+
+	api.NotifyDeletedClient(1, "keep")
+	assert.Nil(t, backing[0], "trailing element 0 in backing array must be nil")
+	_, exists := api.clients[1]
+	assert.False(t, exists, "userID entry must be deleted from map when empty")
+}
