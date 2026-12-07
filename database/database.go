@@ -91,6 +91,14 @@ func New(dialect, connection, defaultUser, defaultPass string, strength int, cre
 		return nil, err
 	}
 
+	// AutoMigrate never drops indexes, so remove the redundant index on the
+	// messages primary key that older schemas created via the `index` tag.
+	if db.Migrator().HasIndex(new(model.Message), "idx_messages_id") {
+		if err := db.Migrator().DropIndex(new(model.Message), "idx_messages_id"); err != nil {
+			return nil, err
+		}
+	}
+
 	userCount := int64(0)
 	db.Find(new(model.User)).Count(&userCount)
 	if createDefaultUserIfNotExist && userCount == 0 {

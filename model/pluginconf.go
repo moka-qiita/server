@@ -4,11 +4,11 @@ import "time"
 
 // PluginConf holds information about the plugin.
 type PluginConf struct {
-	ID            uint `gorm:"primaryKey;autoIncrement"`
-	UserID        uint
+	ID            uint   `gorm:"primaryKey;autoIncrement"`
+	UserID        uint   `gorm:"index"`
 	ModulePath    string `gorm:"type:text"`
 	Token         string `gorm:"type:varchar(180);uniqueIndex:uix_plugin_confs_token"`
-	ApplicationID uint
+	ApplicationID uint   `gorm:"index"`
 	Enabled       bool
 	CreatedAt     time.Time
 	Config        []byte

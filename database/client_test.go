@@ -1,11 +1,16 @@
 package database
 
 import (
+	"context"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/gotify/server/v3/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 func (s *DatabaseSuite) TestClient() {
@@ -209,5 +214,175 @@ func (s *DatabaseSuite) TestUpdateDeletedClientDoesNotRecreateIt() {
 
 	if c, err := s.db.GetClientByID(client.ID); assert.NoError(s.T(), err) {
 		assert.Nil(s.T(), c)
+	}
+}
+
+type queryCounterLogger struct {
+	total   int
+	updates int
+}
+
+func (l *queryCounterLogger) LogMode(logger.LogLevel) logger.Interface { return l }
+func (l *queryCounterLogger) Info(context.Context, string, ...any)     {}
+func (l *queryCounterLogger) Warn(context.Context, string, ...any)     {}
+func (l *queryCounterLogger) Error(context.Context, string, ...any)    {}
+func (l *queryCounterLogger) Trace(_ context.Context, _ time.Time, fc func() (string, int64), _ error) {
+	sqlStr, _ := fc()
+	l.total++
+	if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(sqlStr)), "UPDATE") {
+		l.updates++
+	}
+}
+
+func (s *DatabaseSuite) TestUpdateClientTokensLastUsedAndExpiresAtBulkAndEmptySkip() {
+	user := &model.User{Name: "bulk", Pass: []byte{1}}
+	require.NoError(s.T(), s.db.CreateUser(user))
+
+	base := time.Date(2026, 5, 9, 12, 0, 0, 0, time.UTC)
+	c1 := &model.Client{UserID: user.ID, Token: "BULK1", Name: "c1", CreatedAt: base, ExpiresAfterInactivitySeconds: 0}
+	c2 := &model.Client{UserID: user.ID, Token: "BULK2", Name: "c2", CreatedAt: base, ExpiresAfterInactivitySeconds: 60}
+	c3 := &model.Client{UserID: user.ID, Token: "BULK3", Name: "c3", CreatedAt: base, ExpiresAfterInactivitySeconds: 120}
+	c4 := &model.Client{UserID: user.ID, Token: "BULK4", Name: "c4", CreatedAt: base, ExpiresAfterInactivitySeconds: 300}
+	c5 := &model.Client{UserID: user.ID, Token: "BULK5", Name: "c5", CreatedAt: base, ExpiresAfterInactivitySeconds: 0}
+	untouched := &model.Client{UserID: user.ID, Token: "OTHER", Name: "other", CreatedAt: base, ExpiresAfterInactivitySeconds: 60}
+	for _, c := range []*model.Client{c1, c2, c3, c4, c5, untouched} {
+		require.NoError(s.T(), s.db.CreateClient(c))
+	}
+
+	counter := &queryCounterLogger{}
+	countedDB := &GormDatabase{DB: s.db.DB.Session(&gorm.Session{Logger: counter})}
+
+	used := base.Add(30 * time.Second)
+	// Empty tokens must return immediately without starting a transaction or issuing queries.
+	assert.NoError(s.T(), countedDB.UpdateClientTokensLastUsedAndExpiresAt(nil, &used))
+	assert.NoError(s.T(), countedDB.UpdateClientTokensLastUsedAndExpiresAt([]string{}, &used))
+	assert.Equal(s.T(), 0, counter.total, "empty tokens should execute 0 queries")
+
+	// Non-empty tokens must issue a single bulk UPDATE instead of per-client UPDATEs.
+	tokens := []string{c1.Token, c2.Token, c3.Token, c4.Token, c5.Token}
+	require.NoError(s.T(), countedDB.UpdateClientTokensLastUsedAndExpiresAt(tokens, &used))
+	assert.Equal(s.T(), 1, counter.updates, "5 clients should be updated in 1 bulk UPDATE query")
+
+	for _, tc := range []struct {
+		id         uint
+		wantExpiry *time.Time
+	}{
+		{c1.ID, nil},
+		{c2.ID, ptrTime(used.Add(60 * time.Second))},
+		{c3.ID, ptrTime(used.Add(120 * time.Second))},
+		{c4.ID, ptrTime(used.Add(300 * time.Second))},
+		{c5.ID, nil},
+	} {
+		got, err := s.db.GetClientByID(tc.id)
+		require.NoError(s.T(), err)
+		require.NotNil(s.T(), got)
+		require.NotNil(s.T(), got.LastUsed)
+		assert.Equal(s.T(), used.Unix(), got.LastUsed.Unix())
+		if tc.wantExpiry == nil {
+			assert.Nil(s.T(), got.ExpiresAt)
+		} else {
+			require.NotNil(s.T(), got.ExpiresAt)
+			assert.Equal(s.T(), tc.wantExpiry.Unix(), got.ExpiresAt.Unix())
+		}
+	}
+
+	gotUntouched, err := s.db.GetClientByID(untouched.ID)
+	require.NoError(s.T(), err)
+	require.NotNil(s.T(), gotUntouched)
+	assert.Nil(s.T(), gotUntouched.LastUsed)
+	require.NotNil(s.T(), gotUntouched.ExpiresAt)
+	assert.Equal(s.T(), base.Add(60*time.Second).Unix(), gotUntouched.ExpiresAt.Unix())
+
+	// Also verify nil timestamp falls back to CreatedAt for expires_at.
+	counter.updates = 0
+	require.NoError(s.T(), countedDB.UpdateClientTokensLastUsedAndExpiresAt([]string{c2.Token, c3.Token}, nil))
+	assert.Equal(s.T(), 1, counter.updates)
+	gotC2, err := s.db.GetClientByID(c2.ID)
+	require.NoError(s.T(), err)
+	assert.Nil(s.T(), gotC2.LastUsed)
+	require.NotNil(s.T(), gotC2.ExpiresAt)
+	assert.Equal(s.T(), base.Add(60*time.Second).Unix(), gotC2.ExpiresAt.Unix())
+
+	// Empty tokens must not touch d.DB / start a transaction at all.
+	assert.NoError(s.T(), (&GormDatabase{}).UpdateClientTokensLastUsedAndExpiresAt(nil, &used))
+}
+
+func ptrTime(t time.Time) *time.Time {
+	return &t
+}
+
+func (s *DatabaseSuite) TestUpdateClientTokensLastUsedAndExpiresAtChunksAndClears() {
+	user := &model.User{Name: "chunks", Pass: []byte{1}}
+	require.NoError(s.T(), s.db.CreateUser(user))
+
+	base := time.Date(2026, 5, 9, 12, 0, 0, 0, time.UTC)
+	counter := &queryCounterLogger{}
+	countedDB := &GormDatabase{DB: s.db.DB.Session(&gorm.Session{Logger: counter})}
+
+	// Non-empty tokens matching no rows must not issue any UPDATE.
+	used := base.Add(30 * time.Second)
+	require.NoError(s.T(), countedDB.UpdateClientTokensLastUsedAndExpiresAt([]string{"NOPE1", "NOPE2"}, &used))
+	assert.Equal(s.T(), 0, counter.updates, "0-match tokens should execute 0 UPDATEs")
+
+	// A chunk where every client has ExpiresAfterInactivitySeconds == 0
+	// takes the all-nil branch and must clear stale expires_at values.
+	stale := base.Add(time.Hour)
+	var nilTokens []string
+	var nilIDs []uint
+	for i := range 3 {
+		c := &model.Client{UserID: user.ID, Token: fmt.Sprintf("NIL%d", i), Name: "nil", CreatedAt: base, ExpiresAfterInactivitySeconds: 0, ExpiresAt: &stale}
+		require.NoError(s.T(), s.db.DB.Create(c).Error)
+		nilTokens = append(nilTokens, c.Token)
+		nilIDs = append(nilIDs, c.ID)
+	}
+	counter.updates = 0
+	require.NoError(s.T(), countedDB.UpdateClientTokensLastUsedAndExpiresAt(nilTokens, &used))
+	assert.Equal(s.T(), 1, counter.updates, "all-nil chunk should be 1 UPDATE")
+	for _, id := range nilIDs {
+		got, err := s.db.GetClientByID(id)
+		require.NoError(s.T(), err)
+		require.NotNil(s.T(), got)
+		assert.Nil(s.T(), got.ExpiresAt, "stale expires_at must be cleared by the all-nil branch")
+	}
+
+	// A mixed chunk must clear a stale expires_at via the CASE ELSE
+	// branch for clients that no longer expire.
+	mixedStale := &model.Client{UserID: user.ID, Token: "MIXSTALE", Name: "stale", CreatedAt: base, ExpiresAfterInactivitySeconds: 0, ExpiresAt: &stale}
+	mixedFresh := &model.Client{UserID: user.ID, Token: "MIXFRESH", Name: "fresh", CreatedAt: base, ExpiresAfterInactivitySeconds: 60}
+	require.NoError(s.T(), s.db.DB.Create(mixedStale).Error)
+	require.NoError(s.T(), s.db.CreateClient(mixedFresh))
+	counter.updates = 0
+	require.NoError(s.T(), countedDB.UpdateClientTokensLastUsedAndExpiresAt([]string{mixedStale.Token, mixedFresh.Token}, &used))
+	assert.Equal(s.T(), 1, counter.updates, "mixed chunk should be 1 UPDATE")
+	gotStale, err := s.db.GetClientByID(mixedStale.ID)
+	require.NoError(s.T(), err)
+	require.NotNil(s.T(), gotStale)
+	assert.Nil(s.T(), gotStale.ExpiresAt, "stale expires_at must be cleared by the CASE ELSE branch")
+
+	// More than one chunk: 205 clients must take exactly 2 UPDATEs and
+	// update rows in both chunks.
+	var tokens []string
+	var firstID, lastID uint
+	for i := range 205 {
+		c := &model.Client{UserID: user.ID, Token: fmt.Sprintf("CHUNK%03d", i), Name: "chunk", CreatedAt: base, ExpiresAfterInactivitySeconds: 60}
+		require.NoError(s.T(), s.db.CreateClient(c))
+		tokens = append(tokens, c.Token)
+		if i == 0 {
+			firstID = c.ID
+		}
+		lastID = c.ID
+	}
+	counter.updates = 0
+	usedLater := base.Add(time.Minute)
+	require.NoError(s.T(), countedDB.UpdateClientTokensLastUsedAndExpiresAt(tokens, &usedLater))
+	assert.Equal(s.T(), 2, counter.updates, "205 clients should be updated in 2 chunked UPDATEs")
+	for _, id := range []uint{firstID, lastID} {
+		got, err := s.db.GetClientByID(id)
+		require.NoError(s.T(), err)
+		require.NotNil(s.T(), got)
+		require.NotNil(s.T(), got.LastUsed)
+		assert.Equal(s.T(), usedLater.Unix(), got.LastUsed.Unix())
+		require.NotNil(s.T(), got.ExpiresAt)
+		assert.Equal(s.T(), usedLater.Add(60*time.Second).Unix(), got.ExpiresAt.Unix())
 	}
 }

@@ -1,6 +1,7 @@
 package database
 
 import (
+	"strings"
 	"time"
 
 	"github.com/gotify/server/v3/model"
@@ -66,15 +67,51 @@ func (d *GormDatabase) UpdateClient(client *model.Client) error {
 // UpdateClientTokensLastUsed updates the last used timestamp of clients and
 // keeps the expires_at in sync.
 func (d *GormDatabase) UpdateClientTokensLastUsedAndExpiresAt(tokens []string, t *time.Time) error {
+	if len(tokens) == 0 {
+		return nil
+	}
 	return d.DB.Transaction(func(tx *gorm.DB) error {
 		var clients []*model.Client
 		if err := tx.Where("token IN (?)", tokens).Find(&clients).Error; err != nil {
 			return err
 		}
-		for _, c := range clients {
-			c.LastUsed = t
-			c.PopulateExpiresAt()
-			if err := tx.Model(c).Select("last_used", "expires_at").Updates(c).Error; err != nil {
+		if len(clients) == 0 {
+			return nil
+		}
+		const chunkSize = 200
+		for start := 0; start < len(clients); start += chunkSize {
+			end := min(start+chunkSize, len(clients))
+			chunk := clients[start:end]
+			ids := make([]uint, len(chunk))
+			var caseSQL strings.Builder
+			args := make([]any, 0, len(chunk)*2)
+			for i, c := range chunk {
+				ids[i] = c.ID
+				c.LastUsed = t
+				c.PopulateExpiresAt()
+				if c.ExpiresAt != nil {
+					if caseSQL.Len() == 0 {
+						caseSQL.WriteString("CASE id")
+					}
+					caseSQL.WriteString(" WHEN ? THEN ?")
+					args = append(args, c.ID, *c.ExpiresAt)
+				}
+			}
+			updates := map[string]any{
+				"last_used": t,
+			}
+			if caseSQL.Len() == 0 {
+				updates["expires_at"] = nil
+			} else {
+				// ELSE NULLIF(expires_at, expires_at) evaluates to NULL for
+				// every row while carrying the column's type. A plain
+				// ELSE NULL makes PostgreSQL resolve the CASE result type
+				// to text (unknown-typed parameters + NULL) and reject the
+				// UPDATE with SQLSTATE 42804.
+				caseSQL.WriteString(" ELSE NULLIF(expires_at, expires_at) END")
+				updates["expires_at"] = gorm.Expr(caseSQL.String(), args...)
+			}
+			if err := tx.Model(&model.Client{}).Where("id IN ?", ids).Updates(updates).Error; err != nil {
 				return err
 			}
 		}

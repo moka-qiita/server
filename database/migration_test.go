@@ -6,6 +6,7 @@ import (
 	"github.com/gotify/server/v3/model"
 	"github.com/gotify/server/v3/test"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
@@ -71,4 +72,56 @@ func (s *MigrationSuite) TestMigration() {
 	if app, err := db.GetApplicationByToken("A1234"); assert.NoError(s.T(), err) {
 		assert.Equal(s.T(), "test application", app.Name)
 	}
+}
+
+func (s *MigrationSuite) TestMigrationAddsMissingIndexes() {
+	legacyPath := s.tmpDir.Path("legacy_indexes.db")
+	rawDB, err := gorm.Open(sqlite.Open(legacyPath), &gorm.Config{})
+	require.NoError(s.T(), err)
+	sqlDB, err := rawDB.DB()
+	require.NoError(s.T(), err)
+
+	require.NoError(s.T(), rawDB.Exec(`CREATE TABLE messages (
+		id integer PRIMARY KEY AUTOINCREMENT,
+		application_id integer,
+		message text,
+		title text,
+		priority integer,
+		extras blob,
+		date datetime
+	)`).Error)
+	// Older schemas carried a redundant index on the primary key via the
+	// `index` tag; migration must drop it, not only omit it on fresh DBs.
+	require.NoError(s.T(), rawDB.Exec(`CREATE INDEX idx_messages_id ON messages (id)`).Error)
+	assert.NoError(s.T(), rawDB.Exec(`CREATE TABLE plugin_confs (
+		id integer PRIMARY KEY AUTOINCREMENT,
+		user_id integer,
+		module_path text,
+		token varchar(180),
+		application_id integer,
+		enabled numeric,
+		created_at datetime,
+		config blob,
+		storage blob
+	)`).Error)
+	assert.NoError(s.T(), rawDB.Exec(`INSERT INTO messages (application_id, message, title, priority) VALUES (1, 'hello', 't', 1)`).Error)
+	assert.NoError(s.T(), sqlDB.Close())
+
+	db, err := New("sqlite3", legacyPath, "admin", "admin", 6, true, fixedNow)
+	require.NoError(s.T(), err)
+	defer db.Close()
+
+	assert.False(s.T(), db.DB.Migrator().HasIndex(new(model.Message), "idx_messages_id"), "redundant messages.id index should be dropped on upgraded db")
+	assert.True(s.T(), db.DB.Migrator().HasIndex(new(model.Message), "ApplicationID"), "messages.application_id index should exist after migration")
+	assert.True(s.T(), db.DB.Migrator().HasIndex(new(model.PluginConf), "UserID"), "plugin_confs.user_id index should exist after migration")
+	assert.True(s.T(), db.DB.Migrator().HasIndex(new(model.PluginConf), "ApplicationID"), "plugin_confs.application_id index should exist after migration")
+
+	freshDB, err := New("sqlite3", s.tmpDir.Path("fresh_indexes.db"), "admin", "admin", 6, true, fixedNow)
+	require.NoError(s.T(), err)
+	defer freshDB.Close()
+
+	assert.False(s.T(), freshDB.DB.Migrator().HasIndex(new(model.Message), "idx_messages_id"), "messages.id should not have redundant index")
+	assert.True(s.T(), freshDB.DB.Migrator().HasIndex(new(model.Message), "ApplicationID"), "messages.application_id index should exist on fresh db")
+	assert.True(s.T(), freshDB.DB.Migrator().HasIndex(new(model.PluginConf), "UserID"), "plugin_confs.user_id index should exist on fresh db")
+	assert.True(s.T(), freshDB.DB.Migrator().HasIndex(new(model.PluginConf), "ApplicationID"), "plugin_confs.application_id index should exist on fresh db")
 }
