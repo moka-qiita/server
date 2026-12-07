@@ -418,14 +418,14 @@ func (s *OIDCSuite) Test_ResolveUser_GroupPermissions() {
 			groupsClaim: "groups",
 			groups:      5,
 			wantStatus:  http.StatusInternalServerError,
-			wantErr:     `groups claim "groups" is not a string or string array: 5`,
+			wantErr:     `groups claim "groups" is not a string or string array: int`,
 		},
 		{
 			name:        "register with invalid claim element",
 			groupsClaim: "groups",
 			groups:      []any{"admins", 5},
 			wantStatus:  http.StatusInternalServerError,
-			wantErr:     `groups claim "groups" contains a non-string element: 5`,
+			wantErr:     `groups claim "groups" contains a non-string element: int`,
 		},
 		{
 			name:        "register with claim admin",
@@ -727,9 +727,9 @@ func (s *OIDCSuite) Test_ResolveUser_PermissionErrorDoesNotLogClaims() {
 	var buf bytes.Buffer
 	origLogger := log.Logger
 	log.Logger = zerolog.New(&buf)
-	defer func() {
+	s.T().Cleanup(func() {
 		log.Logger = origLogger
-	}()
+	})
 
 	s.a.GroupsClaim = "groups"
 	s.a.GroupsUser = []string{"allowed"}
@@ -764,4 +764,68 @@ func (s *OIDCSuite) Test_ResolveUser_PermissionErrorDoesNotLogClaims() {
 	assert.Contains(s.T(), logged, "email")
 	assert.Contains(s.T(), logged, "userinfo_claim_keys")
 	assert.Contains(s.T(), logged, "address")
+}
+
+func (s *OIDCSuite) Test_ResolveUser_InvalidGroupsClaimDoesNotLogValue() {
+	var buf bytes.Buffer
+	origLogger := log.Logger
+	log.Logger = zerolog.New(&buf)
+	s.T().Cleanup(func() {
+		log.Logger = origLogger
+	})
+
+	s.a.GroupsClaim = "groups"
+	s.a.GroupsUser = []string{"allowed"}
+
+	tests := []struct {
+		name      string
+		groups    any
+		wantType  string
+		forbidSub []string
+	}{
+		{
+			name:      "map groups claim",
+			groups:    map[string]any{"secret_key": "secret-map-value"},
+			wantType:  "map[string]interface {}",
+			forbidSub: []string{"secret_key", "secret-map-value"},
+		},
+		{
+			name:      "array with non-string element",
+			groups:    []any{"admins", map[string]any{"pii": "secret-elem-value"}},
+			wantType:  "map[string]interface {}",
+			forbidSub: []string{"pii", "secret-elem-value"},
+		},
+	}
+
+	for _, tc := range tests {
+		s.Run(tc.name, func() {
+			buf.Reset()
+			idTokenClaims := map[string]any{
+				"groups": tc.groups,
+			}
+			info := &oidc.UserInfo{
+				Subject: "sub-1",
+				Claims:  map[string]any{"preferred_username": "alice"},
+			}
+
+			_, status, err := s.a.resolveUser(newIDToken(testIssuer, idTokenClaims), info)
+			assert.Equal(s.T(), http.StatusInternalServerError, status)
+			assert.Error(s.T(), err)
+			assert.Contains(s.T(), err.Error(), `"groups"`)
+			assert.Contains(s.T(), err.Error(), tc.wantType)
+			for _, forbidden := range tc.forbidSub {
+				assert.NotContains(s.T(), err.Error(), forbidden)
+			}
+
+			var entry map[string]any
+			assert.NoError(s.T(), json.Unmarshal(buf.Bytes(), &entry))
+			assert.Equal(s.T(), "OIDC: resolve permission", entry["message"])
+			errField, _ := entry["error"].(string)
+			assert.Contains(s.T(), errField, tc.wantType)
+			for _, forbidden := range tc.forbidSub {
+				assert.NotContains(s.T(), errField, forbidden)
+				assert.NotContains(s.T(), buf.String(), forbidden)
+			}
+		})
+	}
 }

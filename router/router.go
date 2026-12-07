@@ -3,8 +3,8 @@ package router
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
 
@@ -273,30 +273,27 @@ func Create(db *database.GormDatabase, vInfo *model.VersionInfo, conf *config.Co
 	return g, streamHandler.Close
 }
 
-var tokenRegexp = regexp.MustCompile("(?i)token=[^&]+")
-
-// containsTokenParam reports whether the raw query contains a token=
-// parameter, matching tokenRegexp's case-insensitive semantics without
-// allocating.
-func containsTokenParam(rawQuery string) bool {
-	const needle = "token="
-	for i := 0; i+len(needle) <= len(rawQuery); i++ {
-		match := true
-		for j := range needle {
-			c := rawQuery[i+j]
-			if 'A' <= c && c <= 'Z' {
-				c += 'a' - 'A'
-			}
-			if c != needle[j] {
-				match = false
-				break
-			}
+func maskTokenQuery(rawQuery string) string {
+	parts := strings.Split(rawQuery, "&")
+	masked := false
+	for i, part := range parts {
+		key, _, hasEq := strings.Cut(part, "=")
+		if !hasEq {
+			continue
 		}
-		if match {
-			return true
+		decodedKey, err := url.QueryUnescape(key)
+		if err != nil {
+			decodedKey = key
+		}
+		if strings.EqualFold(decodedKey, "token") {
+			parts[i] = "token=[masked]"
+			masked = true
 		}
 	}
-	return false
+	if !masked {
+		return rawQuery
+	}
+	return strings.Join(parts, "&")
 }
 
 func accessLogger() gin.HandlerFunc {
@@ -309,16 +306,16 @@ func accessLogger() gin.HandlerFunc {
 		c.Next()
 
 		status := c.Writer.Status()
-		if status < http.StatusBadRequest && (path == "/health" || strings.HasPrefix(path, "/static/")) {
+		fullPath := c.FullPath()
+		if status < http.StatusBadRequest &&
+			(c.Request.Method == http.MethodGet || c.Request.Method == http.MethodHead) &&
+			(fullPath == "/health" || strings.HasPrefix(fullPath, "/static/")) {
 			return
 		}
 
 		clientIP := c.ClientIP()
 		if rawQuery != "" {
-			if containsTokenParam(rawQuery) {
-				rawQuery = tokenRegexp.ReplaceAllString(rawQuery, "token=[masked]")
-			}
-			path = path + "?" + rawQuery
+			path = path + "?" + maskTokenQuery(rawQuery)
 		}
 
 		latency := time.Since(start)

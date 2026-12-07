@@ -477,21 +477,21 @@ func TestAccessLoggerSuppressionAndTokenMasking(t *testing.T) {
 	var buf bytes.Buffer
 	origLogger := log.Logger
 	log.Logger = zerolog.New(&buf)
-	defer func() {
+	t.Cleanup(func() {
 		log.Logger = origLogger
 		mode.Set(prevMode)
-	}()
+	})
 
 	g := gin.New()
 	g.Use(accessLogger())
-	g.GET("/health", func(c *gin.Context) {
+	g.Match([]string{http.MethodGet, http.MethodHead, http.MethodPost}, "/health", func(c *gin.Context) {
 		if c.Query("fail") == "1" {
 			c.Status(http.StatusInternalServerError)
 			return
 		}
 		c.Status(http.StatusOK)
 	})
-	g.GET("/static/*filepath", func(c *gin.Context) {
+	g.Match([]string{http.MethodGet, http.MethodHead, http.MethodPost}, "/static/*filepath", func(c *gin.Context) {
 		switch c.Param("filepath") {
 		case "/missing.js":
 			c.Status(http.StatusNotFound)
@@ -545,5 +545,168 @@ func TestAccessLoggerSuppressionAndTokenMasking(t *testing.T) {
 	assert.NotContains(t, buf.String(), "secret789")
 
 	assert.Equal(t, http.StatusOK, doReq("/message/token=not-a-query?limit=10", "192.0.2.10:12345"))
-	assert.Contains(t, buf.String(), "/message/token=not-a-query?limit=10", "token regexp must not run when query has no token=")
+	assert.Contains(t, buf.String(), "/message/token=not-a-query?limit=10", "token masking must not alter path when query has no token")
+
+	doMethodReq := func(method, target string) int {
+		buf.Reset()
+		req := httptest.NewRequest(method, target, nil)
+		req.RemoteAddr = "192.0.2.10:12345"
+		rec := httptest.NewRecorder()
+		g.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	assert.Equal(t, http.StatusOK, doMethodReq(http.MethodHead, "/health"))
+	assert.Empty(t, buf.String(), "200 HEAD /health should not be logged")
+
+	assert.Equal(t, http.StatusOK, doMethodReq(http.MethodPost, "/health"))
+	assert.NotEmpty(t, buf.String(), "200 POST /health must be logged")
+
+	assert.Equal(t, http.StatusOK, doMethodReq(http.MethodHead, "/static/app.js"))
+	assert.Empty(t, buf.String(), "200 HEAD /static/ should not be logged")
+
+	assert.Equal(t, http.StatusOK, doMethodReq(http.MethodPost, "/static/app.js"))
+	assert.NotEmpty(t, buf.String(), "200 POST /static/ must be logged")
+}
+
+func TestAccessLoggerSuppressionWithRealRouter(t *testing.T) {
+	prevMode := mode.Get()
+	mode.Set(mode.TestDev)
+	var buf bytes.Buffer
+	origLogger := log.Logger
+	log.Logger = zerolog.New(&buf)
+	t.Cleanup(func() {
+		log.Logger = origLogger
+		mode.Set(prevMode)
+	})
+
+	db := testdb.NewDBWithDefaultUser(t)
+	t.Cleanup(db.Close)
+	db.User(2).AppWithToken(1, "Aapp")
+
+	g, closable := Create(
+		db.GormDatabase,
+		&model.VersionInfo{Version: "1.0.0", BuildDate: "2018-02-20-17:30:47", Commit: "asdasds"},
+		&config.Configuration{
+			PassStrength:     5,
+			LocalAuthEnabled: true,
+		},
+	)
+	t.Cleanup(closable)
+
+	buf.Reset()
+	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	rec := httptest.NewRecorder()
+	g.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Empty(t, buf.String(), "200 GET /health should be suppressed")
+
+	buf.Reset()
+	req = httptest.NewRequest(http.MethodHead, "/health", nil)
+	rec = httptest.NewRecorder()
+	g.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Empty(t, buf.String(), "200 HEAD /health should be suppressed")
+
+	buf.Reset()
+	req = httptest.NewRequest(http.MethodGet, "/static/../version", nil)
+	rec = httptest.NewRecorder()
+	g.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.NotEmpty(t, buf.String(), "GET /static/../version must be logged")
+
+	buf.Reset()
+	req = httptest.NewRequest(http.MethodPost, "/static/../message", strings.NewReader(`{"message":"hello"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Gotify-Key", "Aapp")
+	rec = httptest.NewRecorder()
+	g.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.NotEmpty(t, buf.String(), "POST /static/../message must be logged")
+
+	buf.Reset()
+	req = httptest.NewRequest(http.MethodDelete, "/static/../user/2", nil)
+	req.SetBasicAuth("admin", "pw")
+	rec = httptest.NewRecorder()
+	g.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.NotEmpty(t, buf.String(), "DELETE /static/../user/2 must be logged")
+}
+
+func TestAccessLoggerTokenMaskingEdgeCases(t *testing.T) {
+	prevMode := mode.Get()
+	mode.Set(mode.TestDev)
+	var buf bytes.Buffer
+	origLogger := log.Logger
+	log.Logger = zerolog.New(&buf)
+	t.Cleanup(func() {
+		log.Logger = origLogger
+		mode.Set(prevMode)
+	})
+
+	g := gin.New()
+	g.Use(accessLogger())
+	g.GET("/message", func(c *gin.Context) {
+		c.Status(http.StatusOK)
+	})
+
+	tests := []struct {
+		name      string
+		target    string
+		wantPath  string
+		forbidSub []string
+	}{
+		{
+			name:      "percent-encoded first char of token key",
+			target:    "/message?%74oken=secret1",
+			wantPath:  "/message?token=[masked]",
+			forbidSub: []string{"secret1"},
+		},
+		{
+			name:      "percent-encoded middle char of token key",
+			target:    "/message?t%6fken=secret2",
+			wantPath:  "/message?token=[masked]",
+			forbidSub: []string{"secret2"},
+		},
+		{
+			name:      "multiple encoded token params",
+			target:    "/message?limit=10&%74oken=secret1&t%6Fken=secret2",
+			wantPath:  "/message?limit=10&token=[masked]&token=[masked]",
+			forbidSub: []string{"secret1", "secret2"},
+		},
+		{
+			name:     "non-token params with token substring must remain intact",
+			target:   "/message?xtoken=keep1&access_token=keep2&note=x_token=y",
+			wantPath: "/message?xtoken=keep1&access_token=keep2&note=x_token=y",
+		},
+		{
+			name:     "empty token value is consistently masked",
+			target:   "/message?token=&limit=10",
+			wantPath: "/message?token=[masked]&limit=10",
+		},
+		{
+			name:      "mixed token and access_token",
+			target:    "/message?token=secret3&access_token=keep3",
+			wantPath:  "/message?token=[masked]&access_token=keep3",
+			forbidSub: []string{"secret3"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			buf.Reset()
+			req := httptest.NewRequest(http.MethodGet, tc.target, nil)
+			req.RemoteAddr = "192.0.2.10:12345"
+			rec := httptest.NewRecorder()
+			g.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusOK, rec.Code)
+
+			var entry map[string]any
+			assert.NoError(t, json.Unmarshal(buf.Bytes(), &entry))
+			assert.Equal(t, tc.wantPath, entry["path"])
+			for _, forbidden := range tc.forbidSub {
+				assert.NotContains(t, buf.String(), forbidden)
+			}
+		})
+	}
 }

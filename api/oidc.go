@@ -643,14 +643,14 @@ func (a *OIDCAPI) resolvePermission(idTokenClaims, userInfoClaims map[string]any
 		for _, groupRaw := range groupsRaw {
 			group, ok := groupRaw.(string)
 			if !ok {
-				return false, http.StatusInternalServerError, fmt.Errorf("groups claim %q contains a non-string element: %#v", a.GroupsClaim, groupRaw)
+				return false, http.StatusInternalServerError, fmt.Errorf("groups claim %q contains a non-string element: %T", a.GroupsClaim, groupRaw)
 			}
 			groups = append(groups, group)
 		}
 	case string:
 		groups = append(groups, groupsRaw)
 	default:
-		return false, http.StatusInternalServerError, fmt.Errorf("groups claim %q is not a string or string array: %#v", a.GroupsClaim, groupsRaw)
+		return false, http.StatusInternalServerError, fmt.Errorf("groups claim %q is not a string or string array: %T", a.GroupsClaim, groupsRaw)
 	}
 
 	switch {
