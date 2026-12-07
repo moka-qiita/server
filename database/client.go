@@ -1,6 +1,8 @@
 package database
 
 import (
+	"cmp"
+	"slices"
 	"strings"
 	"time"
 
@@ -70,15 +72,32 @@ func (d *GormDatabase) UpdateClientTokensLastUsedAndExpiresAt(tokens []string, t
 	if len(tokens) == 0 {
 		return nil
 	}
+	seen := make(map[string]struct{}, len(tokens))
+	uniqueTokens := make([]string, 0, len(tokens))
+	for _, token := range tokens {
+		if _, ok := seen[token]; ok {
+			continue
+		}
+		seen[token] = struct{}{}
+		uniqueTokens = append(uniqueTokens, token)
+	}
 	return d.DB.Transaction(func(tx *gorm.DB) error {
-		var clients []*model.Client
-		if err := tx.Where("token IN (?)", tokens).Find(&clients).Error; err != nil {
-			return err
+		const chunkSize = 200
+		clients := make([]*model.Client, 0, min(len(uniqueTokens), chunkSize))
+		for start := 0; start < len(uniqueTokens); start += chunkSize {
+			end := min(start+chunkSize, len(uniqueTokens))
+			var chunkClients []*model.Client
+			if err := tx.Where("token IN (?)", uniqueTokens[start:end]).Order("id ASC").Find(&chunkClients).Error; err != nil {
+				return err
+			}
+			clients = append(clients, chunkClients...)
 		}
 		if len(clients) == 0 {
 			return nil
 		}
-		const chunkSize = 200
+		slices.SortFunc(clients, func(a, b *model.Client) int {
+			return cmp.Compare(a.ID, b.ID)
+		})
 		for start := 0; start < len(clients); start += chunkSize {
 			end := min(start+chunkSize, len(clients))
 			chunk := clients[start:end]

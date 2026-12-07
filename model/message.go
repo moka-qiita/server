@@ -6,8 +6,8 @@ import (
 
 // Message holds information about a message.
 type Message struct {
-	ID            uint   `gorm:"autoIncrement;primaryKey"`
-	ApplicationID uint   `gorm:"index"`
+	ID            uint   `gorm:"autoIncrement;primaryKey;index:idx_messages_application_id_id,priority:2"`
+	ApplicationID uint   `gorm:"index:idx_messages_application_id_id,priority:1"`
 	Message       string `gorm:"type:text"`
 	Title         string `gorm:"type:text"`
 	Priority      int

@@ -87,16 +87,8 @@ func New(dialect, connection, defaultUser, defaultPass string, strength int, cre
 		sqldb.SetConnMaxLifetime(9 * time.Minute)
 	}
 
-	if err := db.AutoMigrate(new(model.User), new(model.Application), new(model.Message), new(model.Client), new(model.PluginConf)); err != nil {
+	if err := migrateSchema(db); err != nil {
 		return nil, err
-	}
-
-	// AutoMigrate never drops indexes, so remove the redundant index on the
-	// messages primary key that older schemas created via the `index` tag.
-	if db.Migrator().HasIndex(new(model.Message), "idx_messages_id") {
-		if err := db.Migrator().DropIndex(new(model.Message), "idx_messages_id"); err != nil {
-			return nil, err
-		}
 	}
 
 	userCount := int64(0)
@@ -118,6 +110,34 @@ func New(dialect, connection, defaultUser, defaultPass string, strength int, cre
 	}
 
 	return &GormDatabase{DB: db}, nil
+}
+
+func migrateSchema(db *gorm.DB) error {
+	// AutoMigrate never drops indexes, so remove legacy message indexes before
+	// AutoMigrate builds the composite (application_id, id) index to avoid
+	// unnecessary peak disk usage.
+	migrator := db.Migrator()
+	if err := dropIndexIfExists(migrator, new(model.Message), "idx_messages_id"); err != nil {
+		return err
+	}
+	if err := dropIndexIfExists(migrator, new(model.Message), "idx_messages_application_id"); err != nil {
+		return err
+	}
+	return db.AutoMigrate(new(model.User), new(model.Application), new(model.Message), new(model.Client), new(model.PluginConf))
+}
+
+func dropIndexIfExists(migrator gorm.Migrator, dst any, name string) error {
+	if !migrator.HasTable(dst) || !migrator.HasIndex(dst, name) {
+		return nil
+	}
+	if err := migrator.DropIndex(dst, name); err != nil {
+		// Re-check existence to tolerate concurrent startup TOCTOU (e.g. MySQL).
+		if !migrator.HasIndex(dst, name) {
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 func (d *GormDatabase) updateExisting(value any) error {
