@@ -52,12 +52,17 @@ func (m *DecayMap[K, V]) Pop(key K) (V, bool) {
 
 // Sets a value in the store, overwriting the existing value if exists.
 //
-// Inserting values in non monotonic order is a no op.
+// Timestamps earlier than the map's epoch are clamped to the epoch, and
+// out-of-order timestamps earlier than the last insert are clamped to the
+// last insert time so they are inserted into the current generation.
 func (m *DecayMap[K, V]) Set(now time.Time, key K, value V) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if now.Before(m.lastInsert) {
-		return
+	if now.Before(m.epoch) {
+		now = m.epoch
+	}
+	if !m.lastInsert.IsZero() && now.Before(m.lastInsert) {
+		now = m.lastInsert
 	}
 	m.lastInsert = now
 	curGen := uint64(now.Sub(m.epoch) / m.period)
@@ -81,22 +86,27 @@ func (m *DecayMap[K, V]) Set(now time.Time, key K, value V) {
 		// exceeding the cap by one does not drop every live entry of
 		// the older generation.
 		excess := len(m.maps[0]) + len(m.maps[1]) - m.maxEntries
-		for k := range m.maps[oldIdx] {
-			if excess <= 0 {
-				break
+		if excess > 0 {
+			for k := range m.maps[oldIdx] {
+				if excess <= 0 {
+					break
+				}
+				delete(m.maps[oldIdx], k)
+				excess--
 			}
-			delete(m.maps[oldIdx], k)
-			excess--
-		}
-		for k := range m.maps[curIdx] {
-			if excess <= 0 {
-				break
+			if len(m.maps[oldIdx]) == 0 {
+				m.maps[oldIdx] = make(map[K]V)
 			}
-			if k == key {
-				continue
+			for k := range m.maps[curIdx] {
+				if excess <= 0 {
+					break
+				}
+				if k == key {
+					continue
+				}
+				delete(m.maps[curIdx], k)
+				excess--
 			}
-			delete(m.maps[curIdx], k)
-			excess--
 		}
 	}
 }

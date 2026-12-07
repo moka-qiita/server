@@ -10,6 +10,7 @@ import (
 	"html/template"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -53,12 +54,17 @@ func NewOIDC(conf *config.Configuration, db *database.GormDatabase, userChangeNo
 	}
 	cookieHandler := httphelper.NewCookieHandler(cookieKey, cookieKey, cookieHandlerOpt...)
 
+	transport := oidcTransport()
+
 	opts := []rp.Option{
 		rp.WithCookieHandler(cookieHandler),
 		rp.WithPKCE(cookieHandler),
 		rp.WithSigningAlgsFromDiscovery(),
 		rp.WithLogger(slog.New(zerolog.NewSlogHandler(log.Logger))),
-		rp.WithHTTPClient(&http.Client{Timeout: oidcHTTPTimeout}),
+		rp.WithHTTPClient(&http.Client{
+			Timeout:   oidcHTTPTimeout,
+			Transport: transport,
+		}),
 	}
 
 	provider, err := rp.NewRelyingPartyOIDC(
@@ -96,6 +102,30 @@ const (
 	pendingSessionMaxAge = 10 * time.Minute
 	oidcHTTPTimeout      = 15 * time.Second
 )
+
+// oidcTransport returns a Transport dedicated to OIDC discovery and token
+// requests. It clones http.DefaultTransport so OIDC traffic does not share
+// its connection pool; if DefaultTransport has been replaced with a
+// non-*http.Transport value, it falls back to a fresh Transport with the
+// standard library defaults instead of leaving the client to silently
+// share DefaultTransport.
+func oidcTransport() http.RoundTripper {
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		return dt.Clone()
+	}
+	return &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+}
 
 type pendingOIDCSession struct {
 	RedirectURI string

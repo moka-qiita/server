@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -737,6 +738,12 @@ func (s *OIDCSuite) Test_NewOIDC_SetsHTTPClientTimeout() {
 	}))
 	defer discoveryServer.Close()
 
+	conn, err := net.DialTimeout("tcp", discoveryServer.Listener.Addr().String(), time.Second)
+	if err != nil {
+		s.T().Skipf("loopback unreachable: %v", err)
+	}
+	_ = conn.Close()
+
 	conf := &config.Configuration{
 		PassStrength: 5,
 		OIDC: config.OIDC{
@@ -754,4 +761,23 @@ func (s *OIDCSuite) Test_NewOIDC_SetsHTTPClientTimeout() {
 	client := oidcAPI.Provider.HttpClient()
 	assert.NotSame(s.T(), httphelper.DefaultHTTPClient, client, "OIDC should configure a dedicated HTTP client instead of relying on library default")
 	assert.Equal(s.T(), 15*time.Second, client.Timeout, "OIDC HTTP client must have explicit 15s timeout")
+	assert.NotNil(s.T(), client.Transport, "OIDC HTTP client must configure a dedicated Transport")
+	assert.NotSame(s.T(), http.DefaultTransport, client.Transport, "OIDC HTTP client must not share http.DefaultTransport")
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func (s *OIDCSuite) Test_OIDCTransport_FallbackWhenDefaultTransportReplaced() {
+	orig := http.DefaultTransport
+	http.DefaultTransport = roundTripperFunc(func(*http.Request) (*http.Response, error) {
+		return nil, fmt.Errorf("not used")
+	})
+	s.T().Cleanup(func() { http.DefaultTransport = orig })
+
+	transport := oidcTransport()
+	assert.NotNil(s.T(), transport, "fallback must not leave the client on DefaultTransport")
+	_, ok := transport.(*http.Transport)
+	assert.True(s.T(), ok, "fallback must be a fresh *http.Transport with standard defaults")
 }
