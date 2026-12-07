@@ -9,10 +9,13 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gin-gonic/gin"
 	"github.com/gotify/server/v3/config"
 	"github.com/gotify/server/v3/mode"
 	"github.com/gotify/server/v3/model"
 	"github.com/gotify/server/v3/test/testdb"
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/suite"
 )
@@ -466,4 +469,81 @@ func doRequestAndExpect(t *testing.T, req *http.Request, code int, json string) 
 
 	assert.Equal(t, code, res.StatusCode)
 	assert.JSONEq(t, json, buf.String())
+}
+
+func TestAccessLoggerSuppressionAndTokenMasking(t *testing.T) {
+	prevMode := mode.Get()
+	mode.Set(mode.TestDev)
+	var buf bytes.Buffer
+	origLogger := log.Logger
+	log.Logger = zerolog.New(&buf)
+	defer func() {
+		log.Logger = origLogger
+		mode.Set(prevMode)
+	}()
+
+	g := gin.New()
+	g.Use(accessLogger())
+	g.GET("/health", func(c *gin.Context) {
+		if c.Query("fail") == "1" {
+			c.Status(http.StatusInternalServerError)
+			return
+		}
+		c.Status(http.StatusOK)
+	})
+	g.GET("/static/*filepath", func(c *gin.Context) {
+		switch c.Param("filepath") {
+		case "/missing.js":
+			c.Status(http.StatusNotFound)
+		case "/cached.js":
+			c.Status(http.StatusNotModified)
+		default:
+			c.Status(http.StatusOK)
+		}
+	})
+	g.GET("/message", func(c *gin.Context) {
+		c.Status(http.StatusOK)
+	})
+	g.GET("/message/token=not-a-query", func(c *gin.Context) {
+		c.Status(http.StatusOK)
+	})
+
+	doReq := func(target, remoteAddr string) int {
+		buf.Reset()
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.RemoteAddr = remoteAddr
+		rec := httptest.NewRecorder()
+		g.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	assert.Equal(t, http.StatusOK, doReq("/health", "192.0.2.10:12345"))
+	assert.Empty(t, buf.String(), "non-loopback 200 /health should not be logged")
+
+	assert.Equal(t, http.StatusInternalServerError, doReq("/health?fail=1", "127.0.0.1:12345"))
+	assert.NotEmpty(t, buf.String(), "500 /health should be logged")
+
+	assert.Equal(t, http.StatusOK, doReq("/static/app.js", "192.0.2.10:12345"))
+	assert.Empty(t, buf.String(), "200 /static/ should not be logged")
+
+	assert.Equal(t, http.StatusNotFound, doReq("/static/missing.js", "192.0.2.10:12345"))
+	assert.NotEmpty(t, buf.String(), "404 /static/ should be logged")
+
+	assert.Equal(t, http.StatusNotModified, doReq("/static/cached.js", "192.0.2.10:12345"))
+	assert.Empty(t, buf.String(), "304 /static/ should not be logged")
+
+	assert.Equal(t, http.StatusOK, doReq("/message?token=secret123&limit=10", "192.0.2.10:12345"))
+	assert.Contains(t, buf.String(), "token=[masked]&limit=10")
+	assert.NotContains(t, buf.String(), "secret123")
+
+	assert.Equal(t, http.StatusOK, doReq("/message?limit=10&token=secret456", "192.0.2.10:12345"))
+	assert.Contains(t, buf.String(), "token=[masked]")
+	assert.NotContains(t, buf.String(), "secret456")
+
+	assert.Equal(t, http.StatusOK, doReq("/message?Token=secret789", "192.0.2.10:12345"))
+	assert.Contains(t, buf.String(), "token=[masked]")
+	assert.NotContains(t, buf.String(), "secret789")
+
+	assert.Equal(t, http.StatusOK, doReq("/message/token=not-a-query?limit=10", "192.0.2.10:12345"))
+	assert.Contains(t, buf.String(), "/message/token=not-a-query?limit=10", "token regexp must not run when query has no token=")
 }

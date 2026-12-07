@@ -273,7 +273,31 @@ func Create(db *database.GormDatabase, vInfo *model.VersionInfo, conf *config.Co
 	return g, streamHandler.Close
 }
 
-var tokenRegexp = regexp.MustCompile("token=[^&]+")
+var tokenRegexp = regexp.MustCompile("(?i)token=[^&]+")
+
+// containsTokenParam reports whether the raw query contains a token=
+// parameter, matching tokenRegexp's case-insensitive semantics without
+// allocating.
+func containsTokenParam(rawQuery string) bool {
+	const needle = "token="
+	for i := 0; i+len(needle) <= len(rawQuery); i++ {
+		match := true
+		for j := range needle {
+			c := rawQuery[i+j]
+			if 'A' <= c && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != needle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
 
 func accessLogger() gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -284,22 +308,23 @@ func accessLogger() gin.HandlerFunc {
 
 		c.Next()
 
-		clientIP := c.ClientIP()
-		if (clientIP == "127.0.0.1" || clientIP == "::1") && path == "/health" {
+		status := c.Writer.Status()
+		if status < http.StatusBadRequest && (path == "/health" || strings.HasPrefix(path, "/static/")) {
 			return
 		}
 
+		clientIP := c.ClientIP()
 		if rawQuery != "" {
+			if containsTokenParam(rawQuery) {
+				rawQuery = tokenRegexp.ReplaceAllString(rawQuery, "token=[masked]")
+			}
 			path = path + "?" + rawQuery
 		}
-		path = tokenRegexp.ReplaceAllString(path, "token=[masked]")
 
 		latency := time.Since(start)
 		if latency > time.Minute {
 			latency = latency - latency%time.Second
 		}
-
-		status := c.Writer.Status()
 		evt := log.Info()
 		switch {
 		case status >= 500:

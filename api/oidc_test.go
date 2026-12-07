@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -17,6 +18,8 @@ import (
 	"github.com/gotify/server/v3/mode"
 	"github.com/gotify/server/v3/model"
 	"github.com/gotify/server/v3/test/testdb"
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/suite"
 	"github.com/zitadel/oidc/v3/pkg/client/rp"
@@ -718,4 +721,47 @@ func (s *OIDCSuite) Test_ExternalTokenHandler_UnknownState() {
 
 	assert.Equal(s.T(), 400, s.recorder.Code)
 	assert.EqualError(s.T(), s.ctx.Errors.Last(), "unknown or expired state")
+}
+
+func (s *OIDCSuite) Test_ResolveUser_PermissionErrorDoesNotLogClaims() {
+	var buf bytes.Buffer
+	origLogger := log.Logger
+	log.Logger = zerolog.New(&buf)
+	defer func() {
+		log.Logger = origLogger
+	}()
+
+	s.a.GroupsClaim = "groups"
+	s.a.GroupsUser = []string{"allowed"}
+
+	idTokenClaims := map[string]any{
+		"email":        "secret-pii@example.com",
+		"phone_number": "+81-90-0000-0000",
+		"groups":       []string{"denied"},
+	}
+	info := &oidc.UserInfo{
+		Subject: "sub-1",
+		Claims: map[string]any{
+			"address": "Tokyo Secret St",
+			"groups":  []string{"denied"},
+		},
+	}
+
+	_, status, err := s.a.resolveUser(newIDToken(testIssuer, idTokenClaims), info)
+	assert.Equal(s.T(), http.StatusForbidden, status)
+	assert.Error(s.T(), err)
+
+	logged := buf.String()
+	assert.Contains(s.T(), logged, "OIDC: resolve permission")
+	assert.NotContains(s.T(), logged, "idTokenClaims")
+	assert.NotContains(s.T(), logged, "userinfoClaims")
+	assert.NotContains(s.T(), logged, "secret-pii@example.com")
+	assert.NotContains(s.T(), logged, "+81-90-0000-0000")
+	assert.NotContains(s.T(), logged, "Tokyo Secret St")
+	// Claim names (not values) are logged for troubleshooting.
+	assert.Contains(s.T(), logged, `"groups_claim":"groups"`)
+	assert.Contains(s.T(), logged, "id_token_claim_keys")
+	assert.Contains(s.T(), logged, "email")
+	assert.Contains(s.T(), logged, "userinfo_claim_keys")
+	assert.Contains(s.T(), logged, "address")
 }

@@ -517,7 +517,12 @@ func (a *OIDCAPI) resolveUser(idToken *oidc.IDTokenClaims, info *oidc.UserInfo) 
 
 	hasAdminGroup, status, err := a.resolvePermission(idToken.Claims, info.Claims)
 	if err != nil {
-		log.Err(err).Str("oidc_id", oidcID).Interface("idTokenClaims", idToken.Claims).Interface("userinfoClaims", info.Claims).Msg("OIDC: resolve permission")
+		// Log claim names (never values) so operators can spot a
+		// missing or renamed groups claim without leaking PII.
+		log.Err(err).Str("oidc_id", oidcID).Str("groups_claim", a.GroupsClaim).
+			Strs("id_token_claim_keys", claimKeys(idToken.Claims)).
+			Strs("userinfo_claim_keys", claimKeys(info.Claims)).
+			Msg("OIDC: resolve permission")
 		return nil, status, err
 	}
 
@@ -656,6 +661,17 @@ func (a *OIDCAPI) resolvePermission(idTokenClaims, userInfoClaims map[string]any
 	default:
 		return false, http.StatusForbidden, errors.New("user is not in any allowed group")
 	}
+}
+
+// claimKeys returns the sorted claim names of a claims map, for
+// diagnostics that must not include claim values.
+func claimKeys(claims map[string]any) []string {
+	keys := make([]string, 0, len(claims))
+	for key := range claims {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	return keys
 }
 
 func lookupClaim(name string, idTokenClaims, userInfoClaims map[string]any) (any, bool) {
